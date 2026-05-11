@@ -1,12 +1,15 @@
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-import anthropic
+from google import genai
+from google.genai import types
 
 from dimensions import Dimension, DIMENSIONS, build_system_prompt
 
-MODEL = "claude-sonnet-4-6"
+MODEL = "gemini-3.1-flash-lite-preview"
+FALLBACK_MODEL = "gemma-4-31b"
 
 
 @dataclass
@@ -24,7 +27,28 @@ class AnalysisResult:
     fit_verdict: str           # Match | Partial Match | No Match
     fit_reasoning: str
     scrape_method: str = "unknown"
+    model_used: str = ""
     error: Optional[str] = None
+    raw_response: str = ""
+
+
+def _error_result(
+    dimensions: list[Dimension],
+    model_used: str,
+    error: str,
+    raw: str = "",
+) -> AnalysisResult:
+    return AnalysisResult(
+        dimensions={d.id: DimensionResult("Unknown", "") for d in dimensions},
+        summary_verdict="Inconclusive",
+        match_rate=0,
+        mismatch_details=[],
+        fit_verdict="No Match",
+        fit_reasoning="",
+        model_used=model_used,
+        error=error,
+        raw_response=raw,
+    )
 
 
 def _unreachable_result(dimensions: list[Dimension]) -> AnalysisResult:
@@ -75,21 +99,19 @@ def analyse_row(
     page_text: str,
     ai_summary: str,
     target_profile: str,
-    client: anthropic.Anthropic,
+    client: genai.Client,
     dimensions: list[Dimension] = DIMENSIONS,
     system_prompt: Optional[str] = None,
-    nace_description: str = "",
-    main_activity: str = "",
-    main_customers: str = "",
-    independence_code: str = "",
-    gruppo_yn: str = "",
+    extra_fields: Optional[dict[str, str]] = None,
+    langfuse_trace=None,
+    langfuse_prompt=None,
 ) -> AnalysisResult:
     """
-    Analyse a single company row. system_prompt should be pre-built once per run
-    (via build_system_prompt) and reused across rows to benefit from prompt caching.
+    Analyse a single company row.
 
-    CSV-sourced fields (nace_description, independence_code, gruppo_yn) are injected
-    into the user message so Dimension 3 can use them directly without scraping.
+    extra_fields is a dict of {column_name: value} drawn from any CSV columns the
+    user selects; they are injected verbatim into the user message.
+    langfuse_trace is an optional Langfuse trace object for observability.
     """
     if not page_text:
         return _unreachable_result(dimensions)
@@ -97,13 +119,9 @@ def analyse_row(
     if system_prompt is None:
         system_prompt = build_system_prompt(dimensions)
 
-    csv_fields = "\n".join(filter(None, [
-        f"- NACE industry: {nace_description}" if nace_description else "",
-        f"- Main activity: {main_activity}" if main_activity else "",
-        f"- Main customers: {main_customers}" if main_customers else "",
-        f"- BvD Independence code: {independence_code}" if independence_code else "",
-        f"- Part of a group (Gruppo Y/N): {gruppo_yn}" if gruppo_yn else "",
-    ]))
+    csv_fields = "\n".join(
+        f"- {k}: {v}" for k, v in (extra_fields or {}).items() if v
+    )
 
     user_content = (
         f"## Target company profile\n{target_profile}\n\n"
@@ -112,29 +130,78 @@ def analyse_row(
         f"## AI summary to validate (Full overview)\n{ai_summary}"
     )
 
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=1024,
-        system=[
-            {
-                "type": "text",
-                "text": system_prompt,
-                "cache_control": {"type": "ephemeral"},
-            }
-        ],
-        messages=[{"role": "user", "content": user_content}],
-    )
+    lf_input = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
 
-    raw = response.content[0].text
-    try:
-        return _parse_response(raw, dimensions)
-    except (json.JSONDecodeError, KeyError) as exc:
-        return AnalysisResult(
-            dimensions={d.id: DimensionResult("Unknown", "") for d in dimensions},
-            summary_verdict="Inconclusive",
-            match_rate=0,
-            mismatch_details=[],
-            fit_verdict="No Match",
-            fit_reasoning="",
-            error=f"Failed to parse LLM response: {exc}",
+    def _call(model: str):
+        resp = client.models.generate_content(
+            model=model,
+            contents=user_content,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                max_output_tokens=4096,
+            ),
         )
+        usage = None
+        if resp.usage_metadata:
+            usage = {
+                "input": resp.usage_metadata.prompt_token_count,
+                "output": resp.usage_metadata.candidates_token_count,
+                "total": resp.usage_metadata.total_token_count,
+            }
+        return resp.text or "", usage
+
+    def _call_with_backoff(model: str, attempt_label: str) -> tuple[str, Optional[str]]:
+        """Try model up to 3 times with exponential backoff on rate limit errors."""
+        for attempt in range(3):
+            gen = langfuse_trace.start_generation(
+                name=f"{attempt_label} (attempt {attempt + 1})",
+                model=model,
+                input=lf_input,
+                prompt=langfuse_prompt,
+            ) if langfuse_trace else None
+            try:
+                raw, usage = _call(model)
+                if gen:
+                    gen.update(output=raw or "(empty)", usage_details=usage)
+                    gen.end()
+                return raw, None
+            except Exception as exc:
+                msg = str(exc)
+                if gen:
+                    gen.update(output=f"ERROR: {msg}")
+                    gen.end()
+                is_rate_limit = "429" in msg or "quota" in msg.lower() or "rate" in msg.lower()
+                if is_rate_limit and attempt < 2:
+                    time.sleep(30 * (2 ** attempt))  # 30s, then 60s
+                    continue
+                return "", msg
+        return "", "Max retries exceeded"
+
+    raw, primary_error = _call_with_backoff(MODEL, "primary")
+    model_used = MODEL
+
+    if not raw:
+        model_used = FALLBACK_MODEL
+        raw, fallback_error = _call_with_backoff(FALLBACK_MODEL, "fallback")
+        if not raw:
+            return _error_result(
+                dimensions, FALLBACK_MODEL,
+                f"Primary ({MODEL}): {primary_error or 'empty'} | Fallback ({FALLBACK_MODEL}): {fallback_error or 'empty'}",
+            )
+
+    if not raw:
+        return _error_result(
+            dimensions, model_used,
+            f"Both models returned empty. Primary error: {primary_error or 'none'}",
+        )
+
+    try:
+        result = _parse_response(raw, dimensions)
+        result.raw_response = raw
+        result.model_used = model_used
+        return result
+    except (json.JSONDecodeError, KeyError) as exc:
+        return _error_result(dimensions, model_used, f"Failed to parse LLM response: {exc}", raw)

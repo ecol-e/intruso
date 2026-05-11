@@ -16,6 +16,21 @@ def _extract_text(html: str) -> str:
     return " ".join(text.split())
 
 
+def _classify_httpx_error(exc: Exception) -> str:
+    msg = str(exc)
+    if isinstance(exc, httpx.TimeoutException):
+        return "unreachable:timeout"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"unreachable:http-{exc.response.status_code}"
+    if isinstance(exc, httpx.ConnectError):
+        return "unreachable:dns" if "Name or service not known" in msg or "getaddrinfo" in msg.lower() else "unreachable:connection"
+    if isinstance(exc, httpx.TooManyRedirects):
+        return "unreachable:redirects"
+    if "ssl" in msg.lower() or "certificate" in msg.lower():
+        return "unreachable:ssl"
+    return f"unreachable:unknown ({type(exc).__name__})"
+
+
 def _fetch_with_httpx(url: str) -> tuple[str, str]:
     """Returns (text, 'httpx') or raises."""
     headers = {
@@ -48,24 +63,26 @@ def fetch_page(url: str) -> tuple[str, str]:
     """
     Fetch and extract plain text from a URL.
 
-    Returns (text, method) where method is 'httpx', 'playwright', or 'unreachable'.
-    text is empty string when unreachable.
+    Returns (text, method) where method is 'httpx', 'playwright', or
+    'unreachable:<reason>' when the page could not be fetched.
     """
     if not url or not isinstance(url, str) or not url.startswith(("http://", "https://")):
         url = f"https://{url.lstrip('/')}" if url else ""
 
     if not url:
-        return "", "unreachable"
+        return "", "unreachable:invalid-url"
 
+    httpx_error: Exception | None = None
     try:
         text, method = _fetch_with_httpx(url)
-    except Exception:
+    except Exception as exc:
+        httpx_error = exc
         try:
             text, method = _fetch_with_playwright(url)
         except ImportError:
-            return "", "unreachable"
+            return "", _classify_httpx_error(exc)
         except Exception:
-            return "", "unreachable"
+            return "", _classify_httpx_error(exc)
     else:
         if len(text.split()) < THIN_PAGE_THRESHOLD:
             try:

@@ -1,10 +1,11 @@
 import json
 
-import anthropic
 import duckdb
 import pandas as pd
+from google import genai
+from google.genai import types
 
-MODEL = "claude-sonnet-4-6"
+MODEL = "gemini-3.1-flash-lite-preview"
 
 _SYSTEM_TEMPLATE = """You are a data analyst assistant. The user has loaded a company dataset into a table called `companies`.
 Answer their questions by generating a single DuckDB SQL SELECT query.
@@ -63,21 +64,23 @@ class DuckDBChat:
 
     # ── Querying ───────────────────────────────────────────────────────────────
 
-    def ask(self, question: str, client: anthropic.Anthropic) -> dict:
+    def ask(self, question: str, client: genai.Client) -> dict:
         """
         Translate a natural-language question into SQL, execute it, and return:
         {"answer": str, "sql": str | None, "data": DataFrame | None, "error": str | None}
         """
         system = _SYSTEM_TEMPLATE.format(schema=self._schema)
 
-        response = client.messages.create(
+        response = client.models.generate_content(
             model=MODEL,
-            max_tokens=512,
-            system=system,
-            messages=[{"role": "user", "content": question}],
+            contents=question,
+            config=types.GenerateContentConfig(
+                system_instruction=system,
+                max_output_tokens=512,
+            ),
         )
 
-        raw = response.content[0].text.strip()
+        raw = response.text.strip()
         if raw.startswith("```"):
             parts = raw.split("```")
             raw = parts[1]

@@ -1,8 +1,16 @@
+import io
 import time
 
-import anthropic
 import pandas as pd
+from google import genai
 import streamlit as st
+
+try:
+    from langfuse import Langfuse as _Langfuse
+    from langfuse.types import TraceContext as _TraceContext
+    _LANGFUSE_AVAILABLE = True
+except ImportError:
+    _LANGFUSE_AVAILABLE = False
 
 from analyser import AnalysisResult, analyse_row
 from chat import DuckDBChat
@@ -25,11 +33,7 @@ _DEFAULTS: dict = {
     "url_col": None,
     "summary_col": None,
     "name_col": None,
-    "nace_col": None,
-    "main_activity_col": None,
-    "main_customers_col": None,
-    "independence_col": None,
-    "gruppo_col": None,
+    "extra_cols": [],
     "results": {},       # {row_index: AnalysisResult}
     "chat_db": None,
     "chat_history": [],
@@ -90,8 +94,26 @@ def _badge(icon_map: dict, value: str) -> str:
     return f"{icon} {value}" if icon else value
 
 
-def _get_client() -> anthropic.Anthropic:
-    return anthropic.Anthropic(api_key=st.secrets["ANTHROPIC_API_KEY"])
+def _get_client() -> genai.Client:
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def _get_langfuse():
+    if not _LANGFUSE_AVAILABLE:
+        return None, "langfuse package not installed"
+    pk = st.secrets.get("LANGFUSE_PUBLIC_KEY", "")
+    sk = st.secrets.get("LANGFUSE_SECRET_KEY", "")
+    if not pk or not sk:
+        return None, "keys missing in secrets.toml"
+    try:
+        host = st.secrets.get("LANGFUSE_HOST", st.secrets.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
+        lf = _Langfuse(public_key=pk, secret_key=sk, host=host)
+        ok = lf.auth_check()
+        if not ok:
+            return None, f"auth_check failed (wrong keys or host={host}?)"
+        return lf, None
+    except Exception as exc:
+        return None, str(exc)
 
 
 def _build_display_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
@@ -198,6 +220,14 @@ with st.sidebar:
         st.caption(f"✅ {char_count} chars")
 
     st.divider()
+    _lf_check, _lf_check_err = _get_langfuse()
+    if _lf_check:
+        st.success("Langfuse connected")
+        _lf_check.flush()
+    elif _lf_check_err:
+        st.warning(f"Langfuse: {_lf_check_err}")
+
+    st.divider()
     st.subheader("Analysis Dimensions")
     for dim in DIMENSIONS:
         with st.expander(dim.label):
@@ -213,6 +243,20 @@ st.caption(
     "Upload your CSV, run the AI analysis, then ask questions about your data in plain English."
 )
 
+def _read_csv_robust(uploaded) -> pd.DataFrame:
+    raw = io.BytesIO(uploaded.read())
+    for sep in [",", ";", "\t"]:
+        raw.seek(0)
+        try:
+            df = pd.read_csv(raw, sep=sep, encoding="utf-8-sig")
+            if len(df.columns) > 3:
+                return df
+        except Exception:
+            continue
+    raw.seek(0)
+    return pd.read_csv(raw, encoding="utf-8-sig")
+
+
 # ── Step 1: Upload ─────────────────────────────────────────────────────────────
 
 st.header("1 · Upload data")
@@ -224,7 +268,8 @@ uploaded = st.file_uploader(
 )
 
 if uploaded is not None:
-    df_new = pd.read_csv(uploaded)
+    df_new = _read_csv_robust(uploaded)
+    df_new.columns = [" ".join(c.split()) for c in df_new.columns]
     # Reset on new file
     if (
         st.session_state.df is None
@@ -243,6 +288,7 @@ if uploaded is not None:
 
     with st.expander("Preview (first 5 rows)"):
         st.dataframe(df.head(), use_container_width=True)
+        st.caption("Detected columns: " + " · ".join(df.columns.tolist()))
 
 # ── Step 2: Map columns ────────────────────────────────────────────────────────
 
@@ -252,47 +298,43 @@ if st.session_state.df is not None:
 
     st.header("2 · Map columns")
 
+    _DEFAULTS = {
+        "url_col":     "Website address",
+        "summary_col": "Full overview",
+        "name_col":    "Company name Latin alphabet",
+    }
+
+    def _auto_or_select(label, default_col, options, help="", allow_none=False):
+        if default_col in options:
+            st.success(f"**{label}** → `{default_col}` (auto-detected)")
+            return default_col
+        opts = (["(none)"] + options) if allow_none else options
+        return st.selectbox(label, options=opts, help=help)
+
     c1, c2, c3 = st.columns(3)
     with c1:
-        url_col = st.selectbox(
-            "Website URL column ✱",
-            options=cols,
+        url_col = _auto_or_select(
+            "Website URL column ✱", _DEFAULTS["url_col"], cols,
             help="Column containing the company website URL",
         )
     with c2:
-        summary_col = st.selectbox(
-            "AI summary column ✱",
-            options=cols,
-            help="Column containing the AI-generated company summary to validate (e.g. Full overview)",
+        summary_col = _auto_or_select(
+            "AI summary column ✱", _DEFAULTS["summary_col"], cols,
+            help="Column containing the AI-generated company summary to validate",
         )
     with c3:
-        name_col_raw = st.selectbox(
-            "Company name column",
-            options=["(none)"] + cols,
+        name_col_raw = _auto_or_select(
+            "Company name column", _DEFAULTS["name_col"], cols,
             help="Optional — used to label rows in the results table",
+            allow_none=True,
         )
 
-    with st.expander("Optional context columns (recommended for better D3 analysis)"):
-        oc1, oc2, oc3 = st.columns(3)
-        oc4, oc5 = st.columns(2)
-        with oc1:
-            nace_col_raw = st.selectbox("NACE / industry description", ["(none)"] + cols)
-        with oc2:
-            main_activity_col_raw = st.selectbox("Main activity", ["(none)"] + cols)
-        with oc3:
-            main_customers_col_raw = st.selectbox("Main customers", ["(none)"] + cols)
-        with oc4:
-            independence_col_raw = st.selectbox(
-                "BvD Independence code",
-                ["(none)"] + cols,
-                help="Column with BvD independence code (D = independent, C = fully owned, etc.)",
-            )
-        with oc5:
-            gruppo_col_raw = st.selectbox(
-                "Group membership (Y/N)",
-                ["(none)"] + cols,
-                help="Column flagging whether the company is part of a group",
-            )
+    extra_cols = st.multiselect(
+        "Extra context columns (injected into the analysis prompt)",
+        options=cols,
+        help="Select any CSV columns you want the model to see as additional context. "
+             "All selected columns are passed verbatim — pick what's meaningful for your analysis.",
+    )
 
     def _opt(v: str) -> str | None:
         return None if v == "(none)" else v
@@ -300,11 +342,7 @@ if st.session_state.df is not None:
     st.session_state.url_col = url_col
     st.session_state.summary_col = summary_col
     st.session_state.name_col = _opt(name_col_raw)
-    st.session_state.nace_col = _opt(nace_col_raw)
-    st.session_state.main_activity_col = _opt(main_activity_col_raw)
-    st.session_state.main_customers_col = _opt(main_customers_col_raw)
-    st.session_state.independence_col = _opt(independence_col_raw)
-    st.session_state.gruppo_col = _opt(gruppo_col_raw)
+    st.session_state.extra_cols = extra_cols
 
     # ── Step 3: Run ────────────────────────────────────────────────────────────
 
@@ -314,40 +352,106 @@ if st.session_state.df is not None:
     if not profile_ok:
         st.warning("Fill in the **Target company profile** in the sidebar before running.")
 
-    run_btn = st.button(
-        "▶  Run all rows",
-        type="primary",
-        disabled=not profile_ok or st.session_state.running,
-    )
+    def _is_retryable(idx) -> bool:
+        r = st.session_state.results.get(idx)
+        return r is not None and r.error not in (None, "Website unreachable")
+
+    pending_indices = [
+        idx for idx in df.index
+        if idx not in st.session_state.results or _is_retryable(idx)
+    ]
+    has_partial = bool(st.session_state.results) and len(pending_indices) < len(df)
+
+    btn_col, reset_col = st.columns([4, 1])
+    with btn_col:
+        run_label = "▶  Resume / retry remaining" if has_partial else "▶  Run all rows"
+        run_btn = st.button(
+            run_label,
+            type="primary",
+            disabled=not profile_ok or st.session_state.running or not pending_indices,
+        )
+    with reset_col:
+        reset_btn = st.button(
+            "↺  Reset",
+            disabled=st.session_state.running,
+            help="Clear all cached results and start over",
+        )
+
+    if reset_btn:
+        st.session_state.results = {}
+        st.rerun()
 
     if run_btn:
         st.session_state.running = True
-        st.session_state.results = {}
-        n = len(df)
+        n = len(pending_indices)
+        done = 0
 
         progress_bar = st.progress(0, text="Starting…")
         status_text = st.empty()
         results_container = st.empty()
+        errors_container = st.empty()
 
         try:
             client = _get_client()
+            lf, _lf_err = _get_langfuse()
             system_prompt = build_system_prompt(DIMENSIONS)
+            lf_prompt = None
+            if lf:
+                try:
+                    lf.create_prompt(
+                        name="intruso-analysis-system",
+                        prompt=system_prompt,
+                        labels=["production"],
+                    )
+                    lf_prompt = lf.get_prompt("intruso-analysis-system")
+                except Exception:
+                    pass
+            live_errors: list[tuple[str, str, str]] = []
 
             for i, (idx, row) in enumerate(df.iterrows()):
+                if idx not in pending_indices:
+                    continue
                 company_label = (
                     str(row[st.session_state.name_col])
                     if st.session_state.name_col
                     else f"Row {i + 1}"
                 )
-                status_text.caption(f"Analysing **{company_label}** ({i + 1} / {n})…")
-                progress_bar.progress(i / n)
+                status_text.caption(f"Analysing **{company_label}** ({done + 1} / {n})…")
+                progress_bar.progress(done / n if n else 1)
 
                 url = str(row[url_col])
-                page_text, method = fetch_page(url)
 
-                def _col(col_key: str) -> str:
-                    col = st.session_state.get(col_key)
-                    return str(row[col]) if col and col in row.index else ""
+                # Root span = one trace per row
+                root_span = lf.start_span(
+                    name=company_label,
+                    input={"url": url, "row": int(idx)},
+                    metadata={"url": url, "row": int(idx)},
+                ) if lf else None
+
+                # Tool: web scraping
+                fetch_tool = root_span.start_observation(
+                    name="fetch-page",
+                    as_type="tool",
+                    input={"url": url},
+                ) if root_span else None
+                page_text, method = fetch_page(url)
+                if fetch_tool:
+                    fetch_tool.update(
+                        output={"method": method, "chars": len(page_text), "words": len(page_text.split())},
+                    )
+                    fetch_tool.end()
+
+                extra_fields = {
+                    col: str(row[col])
+                    for col in st.session_state.get("extra_cols", [])
+                    if col in row.index and str(row[col]).strip()
+                }
+
+                # Span: model analysis (wraps all generation attempts)
+                analyse_span = root_span.start_span(
+                    name="analyse",
+                    input={"url": url, "ai_summary": str(row[summary_col])[:500]},
+                ) if root_span else None
 
                 result = analyse_row(
                     page_text=page_text,
@@ -355,25 +459,52 @@ if st.session_state.df is not None:
                     target_profile=st.session_state.target_profile,
                     client=client,
                     dimensions=DIMENSIONS,
-                    nace_description=_col("nace_col"),
-                    main_activity=_col("main_activity_col"),
-                    main_customers=_col("main_customers_col"),
-                    independence_code=_col("independence_col"),
-                    gruppo_yn=_col("gruppo_col"),
+                    extra_fields=extra_fields,
                     system_prompt=system_prompt,
+                    langfuse_trace=analyse_span,
+                    langfuse_prompt=lf_prompt,
                 )
                 result.scrape_method = method
-                st.session_state.results[idx] = result
 
-                with results_container.container():
-                    st.dataframe(
-                        _build_display_df(df, st.session_state.results),
-                        use_container_width=True,
-                        hide_index=True,
+                if analyse_span:
+                    analyse_span.update(
+                        output={
+                            "fit_verdict": result.fit_verdict,
+                            "match_rate": result.match_rate,
+                            "summary_verdict": result.summary_verdict,
+                            "error": result.error,
+                        },
                     )
+                    analyse_span.end()
 
-                time.sleep(1)  # polite crawl delay
+                if root_span:
+                    root_span.update(output={"fit_verdict": result.fit_verdict, "match_rate": result.match_rate})
+                    root_span.end()
 
+                st.session_state.results[idx] = result
+                done += 1
+
+                if result.error and result.error != "Website unreachable":
+                    live_errors.append((company_label, result.error, result.raw_response))
+
+                if done % 5 == 0 or done == n:
+                    with results_container.container():
+                        st.dataframe(
+                            _build_display_df(df, st.session_state.results),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                if live_errors:
+                    with errors_container.container():
+                        st.warning(f"⚠ {len(live_errors)} error(s) so far — will be retried on Resume")
+                        for lbl, err, raw in live_errors:
+                            st.caption(f"**{lbl}**: `{err}` | raw: {raw[:120] or '(empty)'}")
+
+                time.sleep(5)  # stay well under the 15 RPM limit
+
+            if lf:
+                lf.flush()
             progress_bar.progress(1.0, text="Analysis complete!")
             status_text.empty()
 
@@ -393,8 +524,35 @@ if st.session_state.df is not None:
     if st.session_state.results:
         st.header("4 · Results")
 
-        display_df = _build_display_df(df, st.session_state.results)
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
+        # Unreachable breakdown
+        unreachable = [
+            (i, idx, row, st.session_state.results[idx])
+            for i, (idx, row) in enumerate(df.iterrows())
+            if (r := st.session_state.results.get(idx)) and r.error == "Website unreachable"
+        ]
+        if unreachable:
+            from collections import Counter
+            reason_counts = Counter(r.scrape_method for *_, r in unreachable)
+            with st.expander(f"🌐 {len(unreachable)} unreachable websites — breakdown by reason"):
+                for reason, count in sorted(reason_counts.items(), key=lambda x: -x[1]):
+                    st.markdown(f"**`{reason}`** — {count} site(s)")
+                st.divider()
+                for i, idx, row, r in unreachable:
+                    label = str(row[st.session_state.name_col]) if st.session_state.name_col else f"Row {i + 1}"
+                    st.caption(f"{label} · `{r.scrape_method}`")
+
+        # API errors summary
+        error_rows = [
+            (i, idx, row)
+            for i, (idx, row) in enumerate(df.iterrows())
+            if (r := st.session_state.results.get(idx)) and r.error and r.error != "Website unreachable"
+        ]
+        if error_rows:
+            with st.expander(f"⚠ {len(error_rows)} rows with API errors (will be retried on Resume)"):
+                for i, idx, row in error_rows:
+                    label = str(row[st.session_state.name_col]) if st.session_state.name_col else f"Row {i + 1}"
+                    r = st.session_state.results[idx]
+                    st.markdown(f"**{label}** — `{r.error}`")
 
         # Row detail expanders
         with st.expander("Row details — evidence & reasoning"):
@@ -430,6 +588,14 @@ if st.session_state.df is not None:
                     f"**Target fit:** {_badge(_FIT_ICONS, result.fit_verdict)}  \n"
                     f"{result.fit_reasoning}"
                 )
+
+                with st.expander(f"Debug — {company_label}"):
+                    if result.model_used:
+                        st.caption(f"Model: `{result.model_used}`")
+                    if result.error:
+                        st.error(result.error)
+                    st.text_area("Raw model response", result.raw_response, height=250, key=f"raw_{idx}")
+
                 st.divider()
 
         export_df = _build_export_df(df, st.session_state.results)
