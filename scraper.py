@@ -3,6 +3,7 @@ from bs4 import BeautifulSoup
 
 TIMEOUT = 15
 THIN_PAGE_THRESHOLD = 150   # words — below this we try Playwright
+MIN_USEFUL_WORDS = 30       # words — below this after both tiers → treat as unreachable
 TRUNCATE_CHARS = 25_000     # max chars sent to LLM
 
 _STRIP_TAGS = ["script", "style", "nav", "header", "footer", "aside", "noscript"]
@@ -31,14 +32,23 @@ def _classify_httpx_error(exc: Exception) -> str:
     return f"unreachable:unknown ({type(exc).__name__})"
 
 
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br",
+    "DNT": "1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
 def _fetch_with_httpx(url: str) -> tuple[str, str]:
     """Returns (text, 'httpx') or raises."""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (compatible; Intruso/1.0; +https://intruso.app)"
-        )
-    }
-    with httpx.Client(timeout=TIMEOUT, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=TIMEOUT, follow_redirects=True, headers=_BROWSER_HEADERS) as client:
         resp = client.get(url)
         resp.raise_for_status()
         return _extract_text(resp.text), "httpx"
@@ -51,7 +61,13 @@ def _fetch_with_playwright(url: str) -> tuple[str, str]:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            page = browser.new_page()
+            ctx = browser.new_context(
+                user_agent=_BROWSER_HEADERS["User-Agent"],
+                extra_http_headers={
+                    k: v for k, v in _BROWSER_HEADERS.items() if k != "User-Agent"
+                },
+            )
+            page = ctx.new_page()
             page.goto(url, timeout=TIMEOUT * 1000, wait_until="networkidle")
             html = page.content()
             return _extract_text(html), "playwright"
@@ -91,5 +107,9 @@ def fetch_page(url: str) -> tuple[str, str]:
                     text, method = playwright_text, playwright_method
             except (ImportError, Exception):
                 pass  # keep httpx result
+
+    # Both tiers succeeded but returned too little content — JS challenge or WAF block
+    if len(text.split()) < MIN_USEFUL_WORDS:
+        return "", "unreachable:waf-challenge"
 
     return text[:TRUNCATE_CHARS], method

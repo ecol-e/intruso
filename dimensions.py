@@ -21,6 +21,13 @@ PASSING_SCORES: dict[str, list[str]] = {
 }
 
 
+DIM_SCORE_OPTIONS: dict[str, list[str]] = {
+    "dim_1": ["Exclusive", "Predominantly", "Mixed", "Diversified", "Off-target"],
+    "dim_2": ["Pure direct", "Mostly direct", "Hybrid", "Intermediated", "Asset-light / no production"],
+    "dim_3": ["Independent", "Operationally autonomous", "Ambiguous", "Captive"],
+}
+
+
 @dataclass
 class Dimension:
     id: str
@@ -94,6 +101,17 @@ DIMENSIONS: list[Dimension] = [
             "- B: has a majority shareholder (50–99%)\n"
             "- C: fully owned subsidiary (99–100%)\n"
             "- U or blank: ownership unknown or not classified\n\n"
+            "Key nuance — international presence does NOT equal multinational group: "
+            "A company can state 'present in N countries' without owning subsidiaries abroad. "
+            "Distinguish carefully:\n"
+            "- International presence via owned subsidiaries or branches (other companies in other countries "
+            "clearly linked to the same group, consolidated accounts, shared brand infrastructure) → "
+            "treat as a group entity signal that may reduce independence.\n"
+            "- International presence via independent commercial agents or distributors "
+            "('our representatives in...', 'exclusive agent for...', 'export distributors', "
+            "'distribuiti da...') → this does NOT make the company part of a multinational group "
+            "and must NOT downgrade the independence score. Default to at least 'Operationally autonomous' "
+            "in such cases unless other ownership signals indicate otherwise.\n\n"
             "Score using exactly one of these labels:\n"
             "- Independent: strong signals of full market autonomy; no group dependency visible\n"
             "- Operationally autonomous: group membership exists but company presents as independent, "

@@ -13,8 +13,10 @@ except ImportError:
     _LANGFUSE_AVAILABLE = False
 
 from analyser import AnalysisResult, analyse_row
+from archetypes import ARCHETYPES
 from chat import DuckDBChat
-from dimensions import DIMENSIONS, SCORING_LABELS, build_system_prompt
+from corrections import Correction, from_json, to_json
+from dimensions import DIMENSIONS, DIM_SCORE_OPTIONS, SCORING_LABELS, build_system_prompt
 from scraper import fetch_page
 
 # ── Page config ────────────────────────────────────────────────────────────────
@@ -34,7 +36,9 @@ _DEFAULTS: dict = {
     "summary_col": None,
     "name_col": None,
     "extra_cols": [],
-    "results": {},       # {row_index: AnalysisResult}
+    "results": {},           # {row_index: AnalysisResult}
+    "overrides": {},         # {row_index: Correction}  — human corrections
+    "corrections": [],       # list[Correction] — injected into future LLM calls
     "chat_db": None,
     "chat_history": [],
     "running": False,
@@ -130,6 +134,8 @@ def _build_display_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
 
         if result is None:
             r["Status"] = "⏳ Pending"
+            r["Archetype"] = "—"
+            r["Score"] = "—"
             for dim in DIMENSIONS:
                 r[dim.label] = "—"
             r["Summary Verdict"] = "—"
@@ -138,6 +144,8 @@ def _build_display_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
 
         elif result.error == "Website unreachable":
             r["Status"] = "🔴 Unreachable"
+            r["Archetype"] = "—"
+            r["Score"] = "—"
             for dim in DIMENSIONS:
                 r[dim.label] = "—"
             r["Summary Verdict"] = "⚠️ Inconclusive"
@@ -145,14 +153,26 @@ def _build_display_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
             r["Target Fit"] = "✗ No Match"
 
         else:
-            r["Status"] = "✅ Done"
+            override: Correction | None = st.session_state.overrides.get(idx)
+            r["Status"] = "✏️ Overridden" if override else "✅ Done"
+            if result.archetype:
+                conf_icon = {"high": "●", "medium": "◑", "low": "○"}.get(result.archetype.confidence, "")
+                arch_id = override.correct_archetype_id if override else result.archetype.archetype_id
+                r["Archetype"] = f"{arch_id} {conf_icon}"
+            else:
+                r["Archetype"] = "—"
+            r["Score"] = f"{result.weighted_score}%" if result.weighted_score is not None else "—"
             for dim in DIMENSIONS:
-                dr = result.dimensions.get(dim.id)
-                score = dr.score if dr else "Unknown"
+                if override:
+                    score = getattr(override, f"correct_{dim.id}", None) or (result.dimensions.get(dim.id) or type("", (), {"score": "Unknown"})()).score
+                else:
+                    dr = result.dimensions.get(dim.id)
+                    score = dr.score if dr else "Unknown"
                 r[dim.label] = _badge(_SCORE_ICONS, score)  # type: ignore[arg-type]
             r["Summary Verdict"] = _badge(_VERDICT_ICONS, result.summary_verdict)
             r["Match %"] = f"{result.match_rate}%"
-            r["Target Fit"] = _badge(_FIT_ICONS, result.fit_verdict)
+            fit = override.correct_fit if override else result.fit_verdict
+            r["Target Fit"] = _badge(_FIT_ICONS, fit)
 
         rows.append(r)
 
@@ -170,6 +190,11 @@ def _build_export_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
         result: AnalysisResult | None = results.get(idx)
 
         if result is None:
+            r["archetype_id"] = ""
+            r["archetype_label"] = ""
+            r["archetype_confidence"] = ""
+            r["archetype_reasoning"] = ""
+            r["weighted_score"] = ""
             for dim in DIMENSIONS:
                 r[f"{dim.label}_score"] = ""
                 r[f"{dim.label}_evidence"] = ""
@@ -178,7 +203,21 @@ def _build_export_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
             r["mismatch_details"] = ""
             r["fit_verdict"] = ""
             r["fit_reasoning"] = ""
+            r["human_archetype"] = ""
+            r["human_dim_1"] = ""
+            r["human_dim_2"] = ""
+            r["human_dim_3"] = ""
+            r["human_fit"] = ""
+            r["human_note"] = ""
         else:
+            arch = result.archetype
+            arch = result.archetype
+            override = st.session_state.overrides.get(idx)
+            r["archetype_id"] = arch.archetype_id if arch else ""
+            r["archetype_label"] = arch.archetype_label if arch else ""
+            r["archetype_confidence"] = arch.confidence if arch else ""
+            r["archetype_reasoning"] = arch.reasoning if arch else ""
+            r["weighted_score"] = result.weighted_score if result.weighted_score is not None else ""
             for dim in DIMENSIONS:
                 dr = result.dimensions.get(dim.id)
                 r[f"{dim.label}_score"] = dr.score if dr else ""
@@ -188,6 +227,13 @@ def _build_export_df(df: pd.DataFrame, results: dict) -> pd.DataFrame:
             r["mismatch_details"] = " | ".join(result.mismatch_details)
             r["fit_verdict"] = result.fit_verdict
             r["fit_reasoning"] = result.fit_reasoning
+            # Human override columns
+            r["human_archetype"] = override.correct_archetype_id if override else ""
+            r["human_dim_1"] = override.correct_dim_1 if override else ""
+            r["human_dim_2"] = override.correct_dim_2 if override else ""
+            r["human_dim_3"] = override.correct_dim_3 if override else ""
+            r["human_fit"] = override.correct_fit if override else ""
+            r["human_note"] = override.note if override else ""
 
         rows.append(r)
 
@@ -228,12 +274,68 @@ with st.sidebar:
         st.warning(f"Langfuse: {_lf_check_err}")
 
     st.divider()
+    st.subheader("Corrections")
+    uploaded_corrections = st.file_uploader(
+        "Load past corrections (JSON)",
+        type=["json"],
+        key="corrections_upload",
+        help="Upload a corrections file saved from a previous session to pre-load them as learning examples.",
+    )
+    if uploaded_corrections is not None:
+        try:
+            loaded = from_json(uploaded_corrections.read().decode("utf-8"))
+            # Merge: deduplicate by (company_name, url), keep latest
+            existing_keys = {(c.company_name, c.url) for c in st.session_state.corrections}
+            new_ones = [c for c in loaded if (c.company_name, c.url) not in existing_keys]
+            st.session_state.corrections = st.session_state.corrections + new_ones
+            st.success(f"Loaded {len(loaded)} corrections ({len(new_ones)} new).")
+        except Exception as exc:
+            st.error(f"Could not parse corrections file: {exc}")
+
+    n_corr = len(st.session_state.corrections)
+    if n_corr:
+        st.caption(f"{n_corr} correction{'s' if n_corr != 1 else ''} loaded — injected into analysis prompt")
+        st.download_button(
+            f"Download corrections ({n_corr})",
+            data=to_json(st.session_state.corrections),
+            file_name="intruso_corrections.json",
+            mime="application/json",
+        )
+    else:
+        st.caption("No corrections yet. Flag incorrect verdicts in the results panel.")
+
+    st.divider()
     st.subheader("Analysis Dimensions")
     for dim in DIMENSIONS:
         with st.expander(dim.label):
             st.caption(dim.description)
             scores = " · ".join(SCORING_LABELS[dim.scoring])
             st.caption(f"Scoring: {scores}")
+
+    st.divider()
+    st.subheader("Archetype Legend")
+    st.caption(
+        "Each company is classified into a TP archetype before analysis. "
+        "The archetype determines pillar weights and archetype-specific scoring signals."
+    )
+
+    _ARCHETYPE_GROUPS = [
+        ("Manufacturing", ["M1", "M2", "M3", "M4"]),
+        ("Distribution",  ["D1", "D2", "D3", "D4", "D5", "D6"]),
+        ("Services",      ["S1", "S2", "S3", "S4"]),
+        ("Reference",     ["P1"]),
+    ]
+    for group_label, ids in _ARCHETYPE_GROUPS:
+        with st.expander(group_label):
+            for aid in ids:
+                a = ARCHETYPES[aid]
+                weights = (
+                    f"P {a.products_weight}% · F {a.functions_weight}% · I {a.independence_weight}%"
+                    if not a.reference_only else "reference only — non-comparable"
+                )
+                st.markdown(f"**{a.id}** — {a.label}  \n`{weights}`")
+                st.caption(a.definition)
+                st.divider()
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -461,6 +563,7 @@ if st.session_state.df is not None:
                     dimensions=DIMENSIONS,
                     extra_fields=extra_fields,
                     system_prompt=system_prompt,
+                    corrections=st.session_state.corrections,
                     langfuse_trace=analyse_span,
                     langfuse_prompt=lf_prompt,
                 )
@@ -566,6 +669,20 @@ if st.session_state.df is not None:
                     else f"Row {i + 1}"
                 )
                 st.subheader(company_label)
+
+                # Archetype banner
+                if result.archetype:
+                    conf_label = result.archetype.confidence.capitalize()
+                    archetype_text = (
+                        f"**{result.archetype.archetype_id} — {result.archetype.archetype_label}** "
+                        f"(confidence: {conf_label})"
+                    )
+                    if result.archetype.archetype and result.archetype.archetype.reference_only:
+                        st.error(f"P1 counter-pattern flagged — non-comparable: {result.archetype.reasoning}")
+                    else:
+                        score_text = f" · Weighted score: **{result.weighted_score}%**" if result.weighted_score is not None else ""
+                        st.info(f"{archetype_text}{score_text}\n\n{result.archetype.reasoning}")
+
                 dcols = st.columns(len(DIMENSIONS))
                 for j, dim in enumerate(DIMENSIONS):
                     dr = result.dimensions.get(dim.id)
@@ -588,6 +705,87 @@ if st.session_state.df is not None:
                     f"**Target fit:** {_badge(_FIT_ICONS, result.fit_verdict)}  \n"
                     f"{result.fit_reasoning}"
                 )
+
+                # ── Override form ──────────────────────────────────────────
+                existing_override: Correction | None = st.session_state.overrides.get(idx)
+                if existing_override:
+                    st.success(
+                        f"Overridden by analyst · "
+                        f"{existing_override.correct_archetype_id} · "
+                        f"fit: {existing_override.correct_fit}"
+                        + (f' · \"{existing_override.note}\"' if existing_override.note else "")
+                    )
+                    if st.button("Edit override", key=f"edit_override_{idx}"):
+                        st.session_state[f"override_open_{idx}"] = True
+
+                if not existing_override:
+                    if st.button("Flag as incorrect ✏️", key=f"flag_{idx}"):
+                        st.session_state[f"override_open_{idx}"] = True
+
+                if st.session_state.get(f"override_open_{idx}"):
+                    with st.form(key=f"override_form_{idx}"):
+                        st.markdown("**Correct the verdict**")
+                        arch_options = list(ARCHETYPES.keys())
+                        default_arch = (
+                            existing_override.correct_archetype_id
+                            if existing_override
+                            else (result.archetype.archetype_id if result.archetype else arch_options[0])
+                        )
+                        correct_arch = st.selectbox(
+                            "Correct archetype",
+                            options=arch_options,
+                            index=arch_options.index(default_arch) if default_arch in arch_options else 0,
+                            format_func=lambda k: f"{k} — {ARCHETYPES[k].label}",
+                            key=f"form_arch_{idx}",
+                        )
+                        fc1, fc2, fc3 = st.columns(3)
+                        with fc1:
+                            opts1 = DIM_SCORE_OPTIONS["dim_1"]
+                            default1 = existing_override.correct_dim_1 if existing_override else (result.dimensions["dim_1"].score if "dim_1" in result.dimensions else opts1[0])
+                            correct_d1 = st.selectbox("Sector Purity", opts1, index=opts1.index(default1) if default1 in opts1 else 0, key=f"form_d1_{idx}")
+                        with fc2:
+                            opts2 = DIM_SCORE_OPTIONS["dim_2"]
+                            default2 = existing_override.correct_dim_2 if existing_override else (result.dimensions["dim_2"].score if "dim_2" in result.dimensions else opts2[0])
+                            correct_d2 = st.selectbox("Business Model", opts2, index=opts2.index(default2) if default2 in opts2 else 0, key=f"form_d2_{idx}")
+                        with fc3:
+                            opts3 = DIM_SCORE_OPTIONS["dim_3"]
+                            default3 = existing_override.correct_dim_3 if existing_override else (result.dimensions["dim_3"].score if "dim_3" in result.dimensions else opts3[0])
+                            correct_d3 = st.selectbox("Independence", opts3, index=opts3.index(default3) if default3 in opts3 else 0, key=f"form_d3_{idx}")
+                        fit_opts = ["Match", "Partial Match", "No Match"]
+                        default_fit = existing_override.correct_fit if existing_override else result.fit_verdict
+                        correct_fit = st.selectbox("Target fit", fit_opts, index=fit_opts.index(default_fit) if default_fit in fit_opts else 0, key=f"form_fit_{idx}")
+                        note = st.text_input("Note (optional — helps rule synthesis)", value=existing_override.note if existing_override else "", key=f"form_note_{idx}")
+
+                        submitted = st.form_submit_button("Save correction")
+                        if submitted:
+                            from datetime import datetime, timezone
+                            corr = Correction(
+                                timestamp=datetime.now(timezone.utc).isoformat(),
+                                company_name=company_label,
+                                url=str(row[st.session_state.url_col]) if st.session_state.url_col else "",
+                                summary_snippet=str(row[st.session_state.summary_col])[:200] if st.session_state.summary_col else "",
+                                wrong_archetype_id=result.archetype.archetype_id if result.archetype else "",
+                                wrong_archetype_label=result.archetype.archetype_label if result.archetype else "",
+                                wrong_dim_1=result.dimensions["dim_1"].score if "dim_1" in result.dimensions else "",
+                                wrong_dim_2=result.dimensions["dim_2"].score if "dim_2" in result.dimensions else "",
+                                wrong_dim_3=result.dimensions["dim_3"].score if "dim_3" in result.dimensions else "",
+                                wrong_fit=result.fit_verdict,
+                                correct_archetype_id=correct_arch,
+                                correct_archetype_label=ARCHETYPES[correct_arch].label,
+                                correct_dim_1=correct_d1,
+                                correct_dim_2=correct_d2,
+                                correct_dim_3=correct_d3,
+                                correct_fit=correct_fit,
+                                note=note,
+                            )
+                            st.session_state.overrides[idx] = corr
+                            # Replace any previous correction for this company, else append
+                            st.session_state.corrections = [
+                                c for c in st.session_state.corrections
+                                if not (c.company_name == corr.company_name and c.url == corr.url)
+                            ] + [corr]
+                            st.session_state[f"override_open_{idx}"] = False
+                            st.rerun()
 
                 with st.expander(f"Debug — {company_label}"):
                     if result.model_used:

@@ -6,6 +6,11 @@ from typing import Optional
 from google import genai
 from google.genai import types
 
+from archetypes import (
+    ARCHETYPES, ArchetypeResult, archetype_context_block,
+    build_classification_prompt, compute_weighted_score,
+)
+from corrections import Correction, build_corrections_block
 from dimensions import Dimension, DIMENSIONS, build_system_prompt
 
 MODEL = "gemini-3.1-flash-lite-preview"
@@ -30,6 +35,8 @@ class AnalysisResult:
     model_used: str = ""
     error: Optional[str] = None
     raw_response: str = ""
+    archetype: Optional[ArchetypeResult] = None
+    weighted_score: Optional[int] = None
 
 
 def _error_result(
@@ -95,6 +102,79 @@ def _parse_response(raw: str, dimensions: list[Dimension]) -> AnalysisResult:
     )
 
 
+_CLASSIFICATION_PROMPT = build_classification_prompt()
+
+
+def _classify_archetype(
+    page_text: str,
+    ai_summary: str,
+    client: genai.Client,
+    langfuse_trace=None,
+) -> Optional[ArchetypeResult]:
+    """Step 0: classify the company into a TP archetype. Returns None on failure."""
+    user_content = (
+        f"## Website content\n{page_text[:6000]}\n\n"
+        f"## AI summary\n{ai_summary[:1000]}"
+    )
+
+    gen = langfuse_trace.start_generation(
+        name="classify-archetype",
+        model=MODEL,
+        input=[
+            {"role": "system", "content": _CLASSIFICATION_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+    ) if langfuse_trace else None
+
+    try:
+        resp = client.models.generate_content(
+            model=MODEL,
+            contents=user_content,
+            config=types.GenerateContentConfig(
+                system_instruction=_CLASSIFICATION_PROMPT,
+                max_output_tokens=512,
+            ),
+        )
+        raw = resp.text or ""
+        if gen:
+            usage = None
+            if resp.usage_metadata:
+                usage = {
+                    "input": resp.usage_metadata.prompt_token_count,
+                    "output": resp.usage_metadata.candidates_token_count,
+                    "total": resp.usage_metadata.total_token_count,
+                }
+            gen.update(output=raw or "(empty)", usage_details=usage)
+            gen.end()
+    except Exception as exc:
+        if gen:
+            gen.update(output=f"ERROR: {exc}")
+            gen.end()
+        return None
+
+    text = raw.strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        text = parts[1]
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
+
+    try:
+        data = json.loads(text)
+        archetype_id = data.get("archetype_id", "")
+        result = ArchetypeResult(
+            archetype_id=archetype_id,
+            archetype_label=data.get("archetype_label", ""),
+            confidence=data.get("confidence", "low"),
+            reasoning=data.get("reasoning", ""),
+            archetype=ARCHETYPES.get(archetype_id),
+        )
+        return result
+    except (json.JSONDecodeError, KeyError):
+        return None
+
+
 def analyse_row(
     page_text: str,
     ai_summary: str,
@@ -103,6 +183,7 @@ def analyse_row(
     dimensions: list[Dimension] = DIMENSIONS,
     system_prompt: Optional[str] = None,
     extra_fields: Optional[dict[str, str]] = None,
+    corrections: Optional[list[Correction]] = None,
     langfuse_trace=None,
     langfuse_prompt=None,
 ) -> AnalysisResult:
@@ -116,8 +197,31 @@ def analyse_row(
     if not page_text:
         return _unreachable_result(dimensions)
 
-    if system_prompt is None:
-        system_prompt = build_system_prompt(dimensions)
+    # Step 0: classify archetype (soft step — failure doesn't block analysis)
+    archetype_result = _classify_archetype(
+        page_text=page_text,
+        ai_summary=ai_summary,
+        client=client,
+        langfuse_trace=langfuse_trace,
+    )
+
+    # Build system prompt, appending archetype context and correction examples when available
+    base_prompt = system_prompt or build_system_prompt(dimensions)
+    effective_system_prompt = base_prompt
+
+    if (
+        archetype_result
+        and archetype_result.archetype
+        and not archetype_result.archetype.reference_only
+    ):
+        effective_system_prompt += "\n\n" + archetype_context_block(archetype_result.archetype)
+
+    corrections_block = build_corrections_block(
+        corrections or [],
+        archetype_result.archetype_id if archetype_result else "",
+    )
+    if corrections_block:
+        effective_system_prompt += "\n\n" + corrections_block
 
     csv_fields = "\n".join(
         f"- {k}: {v}" for k, v in (extra_fields or {}).items() if v
@@ -131,7 +235,7 @@ def analyse_row(
     )
 
     lf_input = [
-        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": effective_system_prompt},
         {"role": "user", "content": user_content},
     ]
 
@@ -140,7 +244,7 @@ def analyse_row(
             model=model,
             contents=user_content,
             config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
+                system_instruction=effective_system_prompt,
                 max_output_tokens=4096,
             ),
         )
@@ -202,6 +306,22 @@ def analyse_row(
         result = _parse_response(raw, dimensions)
         result.raw_response = raw
         result.model_used = model_used
+        result.archetype = archetype_result
+
+        # Compute archetype-weighted score when classification succeeded
+        if (
+            archetype_result
+            and archetype_result.archetype
+            and not archetype_result.archetype.reference_only
+        ):
+            d1 = result.dimensions.get("dim_1")
+            d2 = result.dimensions.get("dim_2")
+            d3 = result.dimensions.get("dim_3")
+            if d1 and d2 and d3:
+                result.weighted_score = compute_weighted_score(
+                    d1.score, d2.score, d3.score, archetype_result.archetype
+                )
+
         return result
     except (json.JSONDecodeError, KeyError) as exc:
         return _error_result(dimensions, model_used, f"Failed to parse LLM response: {exc}", raw)
